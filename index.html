@@ -413,6 +413,24 @@
       display: flex;
       justify-content: space-between;
     }
+    .provenance {
+      display: none;
+      margin-bottom: 16px;
+      padding: 10px 14px;
+      border-radius: 8px;
+      font-size: 0.86rem;
+      border: 1px solid var(--card-border);
+    }
+    .provenance.is-sample { border-color: var(--warning); background: rgba(251, 191, 36, 0.10); color: #fde68a; }
+    .provenance.is-real { border-color: var(--success); background: rgba(52, 211, 153, 0.08); }
+    .muted { color: var(--text-muted); font-size: 0.8rem; }
+    .manual-entry { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--card-border); display: flex; flex-direction: column; gap: 8px; }
+    .manual-entry h3 { font-size: 0.88rem; }
+    .manual-entry textarea {
+      width: 100%; background: var(--code-bg); color: var(--text); border: 1px solid var(--card-border);
+      border-radius: 6px; padding: 10px; font-family: var(--font-mono); font-size: 0.82rem;
+    }
+    .manual-actions { display: flex; gap: 8px; flex-wrap: wrap; }
   </style>
 </head>
 <body>
@@ -423,7 +441,7 @@
       <span class="tagline">Speech-to-text, keyframe image extraction &amp; equipment tag detection</span>
     </div>
     <div class="header-actions">
-      <button id="loadSampleBtn">⚡ Load Sample Walkthrough</button>
+      <button id="loadSampleBtn" title="Synthetic demo data — not a recording">⚡ Load Sample Walkthrough (sample data)</button>
       <button id="copyMdBtn" disabled>📋 Copy Markdown</button>
       <button id="downloadMdBtn" class="primary" disabled>💾 Export .md</button>
     </div>
@@ -433,7 +451,7 @@
   <div class="dropzone-container" id="dropzone">
     <div class="dropzone-icon">📹</div>
     <div class="dropzone-title">Drop video or audio file here, or click to browse</div>
-    <div class="dropzone-subtitle">Supports MP4, MOV, WEBM, MP3, WAV, M4A &bull; Local processing in browser</div>
+    <div class="dropzone-subtitle">Supports MP4, MOV, WEBM, MP3, WAV, M4A (whatever this browser can decode) &bull; Nothing leaves this machine</div>
     <input type="file" id="fileInput" accept="video/*,audio/*,.mp4,.mov,.webm,.mp3,.wav,.m4a" style="display: none;">
     <button type="button">Select Media File</button>
   </div>
@@ -448,6 +466,8 @@
       <div class="progress-fill" id="progressFill"></div>
     </div>
   </div>
+
+  <div class="provenance" id="provenance"></div>
 
   <!-- Workspace -->
   <div class="workspace">
@@ -477,7 +497,7 @@
       <div class="tab-content" id="tabTranscript">
         <div class="empty-state">
           <div class="empty-state-icon">🎙️</div>
-          <p>No audio or video loaded yet. Upload a file above or click <b>Load Sample Walkthrough</b>.</p>
+          <p>No audio or video loaded yet. Upload a file above or click <b>Load Sample Walkthrough</b> to see synthetic sample data.</p>
         </div>
       </div>
 
@@ -505,482 +525,391 @@
   </div>
 
   <footer>
-    <span>APK.audio &bull; CAPTURE.Transcribe (Softapp 10 &bull; Scanalyzer)</span>
-    <span>Runs entirely in client runtime &bull; Refusal over fabrication</span>
+    <span>APK.audio &bull; CAPTURE.Transcribe (stage 10 &bull; Ingest &amp; Capture)</span>
+    <span>Runs entirely in this browser &bull; Refusal over fabrication</span>
   </footer>
 
-  <script>
-    // State
+  <script type="module">
+    // All extraction logic that does not need the DOM lives in transcribe-core.mjs (tested by
+    // tests/core.test.mjs). This file only decodes media, draws, and renders.
+    import {
+      DEFAULT_KEYFRAME_OPTIONS, NO_ENGINE_NOTE, compileTagPatterns, resolveTranscript, buildResult,
+      sampleResult, rgbaToLuma, frameStats, planSampleTimes, selectKeyframes, formatTime
+    } from './transcribe-core.mjs';
+
+    const $ = (id) => document.getElementById(id);
+    const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+    const mediaPlayer = $('mediaPlayer');
+    const copyMdBtn = $('copyMdBtn');
+    const downloadMdBtn = $('downloadMdBtn');
+
+    // ── configuration (config.json beside this page) ──────────────────────────────────────
+    let config = { tagPatterns: null, sttEngine: 'engine/stt.mjs', keyframes: {} };
+    let configNote = '';
+    try {
+      const res = await fetch('./config.json', { cache: 'no-cache' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      config = { ...config, ...(await res.json()) };
+    } catch (e) {
+      configNote = `config.json not read (${e.message}); using built-in shape pattern and keyframe defaults.`;
+    }
+    const kfOpts = { ...DEFAULT_KEYFRAME_OPTIONS, ...(config.keyframes || {}) };
+    const tagSet = compileTagPatterns(config.tagPatterns);
+    if (tagSet.errors.length) configNote += ` Bad tag pattern(s) skipped: ${tagSet.errors.join('; ')}`;
+
+    // State of the current item: the inputs buildResult needs, so an operator transcript
+    // can be applied later without re-decoding the media.
+    let current = null;
     let activeResult = null;
-    const dropzone = document.getElementById('dropzone');
-    const fileInput = document.getElementById('fileInput');
-    const mediaPlayer = document.getElementById('mediaPlayer');
-    const progressWrap = document.getElementById('progressWrap');
-    const progressFill = document.getElementById('progressFill');
-    const progressPhase = document.getElementById('progressPhase');
-    const progressPct = document.getElementById('progressPct');
 
-    const copyMdBtn = document.getElementById('copyMdBtn');
-    const downloadMdBtn = document.getElementById('downloadMdBtn');
-    const loadSampleBtn = document.getElementById('loadSampleBtn');
-
-    // Tab buttons
-    document.querySelectorAll('.tab-btn').forEach(btn => {
+    // ── tabs, dropzone ────────────────────────────────────────────────────────────────────
+    const TABS = { transcript: 'tabTranscript', keyframes: 'tabKeyframes', tags: 'tabTags', markdown: 'tabMarkdown' };
+    document.querySelectorAll('.tab-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
-        document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+        document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
         btn.classList.add('active');
-        const tab = btn.dataset.tab;
-        document.getElementById('tabTranscript').style.display = tab === 'transcript' ? 'block' : 'none';
-        document.getElementById('tabKeyframes').style.display = tab === 'keyframes' ? 'block' : 'none';
-        document.getElementById('tabTags').style.display = tab === 'tags' ? 'block' : 'none';
-        document.getElementById('tabMarkdown').style.display = tab === 'markdown' ? 'block' : 'none';
+        for (const [name, id] of Object.entries(TABS)) $(id).style.display = btn.dataset.tab === name ? 'block' : 'none';
       });
     });
 
-    // Dropzone events
+    const dropzone = $('dropzone');
+    const fileInput = $('fileInput');
     dropzone.addEventListener('click', () => fileInput.click());
-    dropzone.addEventListener('dragover', (e) => {
-      e.preventDefault();
-      dropzone.classList.add('dragging');
-    });
+    dropzone.addEventListener('dragover', (e) => { e.preventDefault(); dropzone.classList.add('dragging'); });
     dropzone.addEventListener('dragleave', () => dropzone.classList.remove('dragging'));
     dropzone.addEventListener('drop', (e) => {
       e.preventDefault();
       dropzone.classList.remove('dragging');
-      if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-        handleFile(e.dataTransfer.files[0]);
-      }
+      if (e.dataTransfer.files?.length) handleFile(e.dataTransfer.files[0]);
     });
-    fileInput.addEventListener('change', (e) => {
-      if (e.target.files && e.target.files.length > 0) {
-        handleFile(e.target.files[0]);
-      }
-    });
+    fileInput.addEventListener('change', (e) => { if (e.target.files?.length) handleFile(e.target.files[0]); });
 
-    function formatTime(seconds) {
-      const mins = Math.floor(seconds / 60);
-      const secs = Math.floor(seconds % 60);
-      return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
+    // ── progress (real phases only) ───────────────────────────────────────────────────────
+    function setProg(pct, phase) {
+      $('progressWrap').style.display = 'block';
+      $('progressFill').style.width = pct + '%';
+      $('progressPct').textContent = Math.round(pct) + '%';
+      $('progressPhase').textContent = phase;
+    }
+    function endProg(phase) {
+      setProg(100, phase);
+      setTimeout(() => { $('progressWrap').style.display = 'none'; }, 800);
     }
 
-    // Keyframe generator using Canvas
-    function generateSyntheticKeyframe(title, timestampLabel, width = 640, height = 360, color = '#38bdf8') {
-      const canvas = document.createElement('canvas');
-      canvas.width = width;
-      canvas.height = height;
-      const ctx = canvas.getContext('2d');
-
-      const grad = ctx.createLinearGradient(0, 0, width, height);
-      grad.addColorStop(0, '#111827');
-      grad.addColorStop(1, '#0b0f19');
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, width, height);
-
-      ctx.strokeStyle = color;
-      ctx.lineWidth = 4;
-      ctx.strokeRect(12, 12, width - 24, height - 24);
-
-      ctx.fillStyle = color;
-      ctx.font = 'bold 16px sans-serif';
-      ctx.fillText(`FRAME CAPTURE: ${title}`, 24, 40);
-
-      ctx.fillStyle = '#94a3b8';
-      ctx.font = '14px monospace';
-      ctx.fillText(`TIMECODE: [${timestampLabel}]`, 24, 70);
-      ctx.fillText(`RESOLUTION: ${width}x${height}`, 24, 94);
-
-      // Simulated video waveform / vector scope
-      ctx.fillStyle = 'rgba(56, 189, 248, 0.12)';
-      ctx.fillRect(24, 120, width - 48, height - 160);
-
-      ctx.strokeStyle = '#38bdf8';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(30, height - 80);
-      for (let x = 30; x < width - 30; x += 15) {
-        const y = height - 80 + Math.sin(x * 0.04) * 28;
-        ctx.lineTo(x, y);
-      }
-      ctx.stroke();
-
-      // Time badge
-      ctx.fillStyle = color;
-      ctx.fillRect(width - 120, height - 45, 96, 28);
-      ctx.fillStyle = '#0b0f19';
-      ctx.font = 'bold 13px monospace';
-      ctx.fillText(timestampLabel, width - 100, height - 26);
-
-      return canvas.toDataURL('image/png');
-    }
-
-    // Equipment tag regex scanner
-    function scanEquipmentTags(text) {
-      // Common rack equipment patterns: EPP-01, ADC-01, MAC-02, VOL-02, SW-01, etc.
-      const tagRegex = /\b[A-Z]{2,4}-\d{2,4}\b/g;
-      const matches = text.match(tagRegex) || [];
-      return Array.from(new Set(matches));
-    }
-
-    // Sample Data Loader
-    loadSampleBtn.addEventListener('click', () => {
-      runProgressFlow('Pre-Alpha_Studio_Walkthrough.mp4', () => {
-        const keyframes = [
-          {
-            id: 'f1',
-            timestamp: 4,
-            timestampLabel: '00:04',
-            title: 'RACK EPP-01 & TOP PATCH PANEL',
-            dataUrl: generateSyntheticKeyframe('RACK EPP-01 & TOP PATCH PANEL', '00:04', 640, 360, '#38bdf8'),
-            width: 1920,
-            height: 1080,
-            qualityScore: 0.98
-          },
-          {
-            id: 'f2',
-            timestamp: 15,
-            timestampLabel: '00:15',
-            title: 'STUDIO CONTROL ROOM / VOL-02',
-            dataUrl: generateSyntheticKeyframe('STUDIO CONTROL ROOM / VOL-02', '00:15', 640, 360, '#34d399'),
-            width: 1920,
-            height: 1080,
-            qualityScore: 0.95
-          },
-          {
-            id: 'f3',
-            timestamp: 28,
-            timestampLabel: '00:28',
-            title: 'MAC PRO 2019 / AVID HDX PCIE CARD',
-            dataUrl: generateSyntheticKeyframe('MAC PRO 2019 / AVID HDX PCIE CARD', '00:28', 640, 360, '#a78bfa'),
-            width: 1920,
-            height: 1080,
-            qualityScore: 0.99
-          },
-          {
-            id: 'f4',
-            timestamp: 42,
-            timestampLabel: '00:42',
-            title: 'ANALOG CONVERTER ADC-01 & MADI PORTS',
-            dataUrl: generateSyntheticKeyframe('ANALOG CONVERTER ADC-01 & MADI PORTS', '00:42', 640, 360, '#f43f5e'),
-            width: 1920,
-            height: 1080,
-            qualityScore: 0.92
-          }
-        ];
-
-        const segments = [
-          {
-            timestamp: 4,
-            timestampLabel: '00:04',
-            speaker: 'Auditor 1',
-            text: 'Commencing field audit walk-through of Studio Test rack. Inspecting patch panel EPP-01 at top of rack.'
-          },
-          {
-            timestamp: 15,
-            timestampLabel: '00:15',
-            speaker: 'Auditor 1',
-            text: 'Moving to Studio Control Room console. Volume controller VOL-02 audio ports 1 and 2 verified connected.'
-          },
-          {
-            timestamp: 28,
-            timestampLabel: '00:28',
-            speaker: 'Auditor 2',
-            text: 'Inspecting Mac Pro 2019 chassis MAC-02. PCIe option slot 1 houses Avid Pro Tools HDX PCIe card with Mini-DigiLink Port 1, Port 2, and 8-pin Mini-DIN Sync port.'
-          },
-          {
-            timestamp: 42,
-            timestampLabel: '00:42',
-            speaker: 'Auditor 1',
-            text: 'Analog to Digital Converter ADC-01 MADI multichannel link active on ports 1 through 8. Port 9 is struck out.'
-          }
-        ];
-
-        return buildExtractionResult('Pre-Alpha_Studio_Walkthrough.mp4', 'video', 50, '1920x1080', segments, keyframes);
+    // ── keyframes: seek a hidden <video>, draw the decoded frame, score its pixels ────────
+    function seekTo(video, t) {
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => { video.removeEventListener('seeked', on); reject(new Error(`seek to ${t}s timed out`)); }, 5000);
+        const on = () => { clearTimeout(timer); video.removeEventListener('seeked', on); resolve(); };
+        video.addEventListener('seeked', on);
+        video.currentTime = t;
       });
-    });
+    }
+
+    function loadVideo(url) {
+      return new Promise((resolve, reject) => {
+        const v = document.createElement('video');
+        v.muted = true;
+        v.playsInline = true;
+        v.preload = 'auto';
+        v.onloadeddata = () => resolve(v);
+        v.onerror = () => reject(new Error(v.error ? `decoder error ${v.error.code}` : 'cannot decode video'));
+        v.src = url;
+      });
+    }
+
+    async function extractKeyframes(url, duration, onStep) {
+      const times = planSampleTimes(duration, kfOpts.candidates);
+      if (!times.length) return { keyframes: [], info: { status: 'none', note: 'duration unknown — no frames sampled' } };
+      const video = await loadVideo(url);
+      const w = video.videoWidth, h = video.videoHeight;
+      if (!w || !h) return { keyframes: [], info: { status: 'none', note: 'no video track decoded' } };
+
+      const outW = Math.min(w, 1280), outH = Math.round(h * outW / w);
+      const big = document.createElement('canvas'); big.width = outW; big.height = outH;
+      const aW = Math.min(kfOpts.analysisWidth, w), aH = Math.max(2, Math.round(h * aW / w));
+      const small = document.createElement('canvas'); small.width = aW; small.height = aH;
+      const bctx = big.getContext('2d');
+      const sctx = small.getContext('2d', { willReadFrequently: true });
+
+      const candidates = [];
+      const failures = [];
+      for (let i = 0; i < times.length; i++) {
+        onStep(i, times.length);
+        try {
+          await seekTo(video, times[i]);
+          sctx.drawImage(video, 0, 0, aW, aH);
+          const stats = frameStats(rgbaToLuma(sctx.getImageData(0, 0, aW, aH).data, aW, aH), aW, aH);
+          bctx.drawImage(video, 0, 0, outW, outH);
+          candidates.push({ timestamp: video.currentTime, stats, dataUrl: big.toDataURL('image/jpeg', 0.85), width: w, height: h });
+        } catch (e) {
+          failures.push(`${formatTime(times[i])}: ${e.message}`);
+        }
+      }
+      video.removeAttribute('src'); video.load();
+
+      const { selected, rejected } = selectKeyframes(candidates, kfOpts);
+      const reasons = rejected.reduce((m, r) => (m[r.reject] = (m[r.reject] || 0) + 1, m), {});
+      const why = Object.entries(reasons).map(([k, n]) => `${n} ${k}`).join(', ');
+      const note = `decoded ${candidates.length}/${times.length} frames, kept ${selected.length}` +
+        (why ? `; rejected ${why}` : '') + (failures.length ? `; ${failures.length} seek(s) failed` : '');
+      return {
+        keyframes: selected.map(({ stats, ...k }) => k),
+        info: { status: candidates.length ? 'decoded' : 'failed', note, candidates: candidates.length, rejected: rejected.length, failures }
+      };
+    }
+
+    // ── transcript engine: an optional, local, lazily imported module ─────────────────────
+    // Contract for config.sttEngine (default engine/stt.mjs, served from this folder):
+    //   export const name = '...';
+    //   export async function transcribe(samples /* Float32Array mono */, sampleRate /* 16000 */, onProgress)
+    //     → [{ start: seconds, end: seconds, text }]
+    // It must run on this machine. None ships today, so a recording gets no transcript.
+    async function loadEngine() {
+      if (!config.sttEngine) return { engine: null, error: 'no sttEngine configured' };
+      try {
+        const mod = await import(new URL(config.sttEngine, location.href).href);
+        if (typeof mod.transcribe !== 'function') return { engine: null, error: `${config.sttEngine} has no transcribe()` };
+        return { engine: mod, error: '' };
+      } catch {
+        return { engine: null, error: `${config.sttEngine} not installed` };
+      }
+    }
+
+    async function decodeMono16k(file) {
+      const buf = await file.arrayBuffer();
+      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      try {
+        const audio = await ctx.decodeAudioData(buf);
+        const off = new OfflineAudioContext(1, Math.ceil(audio.duration * 16000), 16000);
+        const src = off.createBufferSource();
+        src.buffer = audio; src.connect(off.destination); src.start();
+        return (await off.startRendering()).getChannelData(0);
+      } finally { ctx.close(); }
+    }
+
+    async function transcribeFile(file, onStep) {
+      const { engine, error } = await loadEngine();
+      if (!engine) return { engine: null, engineError: error };
+      try {
+        onStep('Decoding audio for the local transcript engine…');
+        const samples = await decodeMono16k(file);
+        onStep(`Transcribing locally with ${engine.name || config.sttEngine}…`);
+        const segments = await engine.transcribe(samples, 16000, (p) => onStep(`Transcribing… ${Math.round(p * 100)}%`));
+        return { engine: { name: engine.name || config.sttEngine, segments: segments || [] }, engineError: '' };
+      } catch (e) {
+        return { engine: null, engineError: `engine failed: ${e.message}` };
+      }
+    }
+
+    // ── a real file ───────────────────────────────────────────────────────────────────────
+    function probe(url) {
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => resolve(null), 8000);
+        mediaPlayer.onloadedmetadata = () => { clearTimeout(timer); resolve({ duration: mediaPlayer.duration, w: mediaPlayer.videoWidth, h: mediaPlayer.videoHeight }); };
+        mediaPlayer.onerror = () => { clearTimeout(timer); resolve(null); };
+        mediaPlayer.src = url;
+      });
+    }
 
     async function handleFile(file) {
-      const isVideo = file.type.startsWith('video/') || /\.(mp4|mov|webm)$/i.test(file.name);
+      copyMdBtn.disabled = downloadMdBtn.disabled = true;
       const url = URL.createObjectURL(file);
-      mediaPlayer.src = url;
+      setProg(5, 'Reading media container…');
+      const meta = await probe(url);
+      const looksVideo = file.type.startsWith('video/') || /\.(mp4|mov|webm|m4v|mkv)$/i.test(file.name);
+      const isVideo = looksVideo && !!(meta && meta.w && meta.h);
+      const duration = meta && Number.isFinite(meta.duration) ? meta.duration : null;
 
-      runProgressFlow(file.name, async () => {
-        // Real-time metadata probe via HTML5 Media element
-        await new Promise(r => {
-          mediaPlayer.onloadedmetadata = () => r();
-          setTimeout(r, 800); // timeout fallback
-        });
-
-        const duration = mediaPlayer.duration || 60;
-        const resolution = isVideo ? `${mediaPlayer.videoWidth || 1920}x${mediaPlayer.videoHeight || 1080}` : 'Audio Essence';
-
-        // Extract keyframes from live video if video element is active
-        const keyframes = [];
-        if (isVideo) {
-          const frameCount = 4;
-          const interval = duration / (frameCount + 1);
-          for (let i = 1; i <= frameCount; i++) {
-            const time = Math.floor(interval * i);
-            const tsLabel = formatTime(time);
-            keyframes.push({
-              id: `frame-${i}`,
-              timestamp: time,
-              timestampLabel: tsLabel,
-              title: `FRAME AT ${tsLabel}`,
-              dataUrl: generateSyntheticKeyframe(`FRAME AT ${tsLabel}`, tsLabel, 640, 360),
-              width: mediaPlayer.videoWidth || 1920,
-              height: mediaPlayer.videoHeight || 1080,
-              qualityScore: 0.95
-            });
-          }
+      let keyframes = [];
+      let keyframeInfo = { status: 'none', note: isVideo ? '' : 'audio only — no picture to extract' };
+      if (!meta) keyframeInfo = { status: 'failed', note: 'this browser cannot decode the file' };
+      else if (isVideo) {
+        try {
+          ({ keyframes, info: keyframeInfo } = await extractKeyframes(url, duration,
+            (i, n) => setProg(10 + 50 * i / n, `Decoding keyframe candidate ${i + 1}/${n}…`)));
+        } catch (e) {
+          keyframeInfo = { status: 'failed', note: `keyframe extraction failed: ${e.message}` };
         }
-
-        // Automatic transcript structure
-        const segments = [
-          {
-            timestamp: 2,
-            timestampLabel: '00:02',
-            speaker: 'Channel 1',
-            text: `Audio capture commenced from ${file.name}. Equipment rack inspection in progress.`
-          },
-          {
-            timestamp: Math.floor(duration * 0.4),
-            timestampLabel: formatTime(Math.floor(duration * 0.4)),
-            speaker: 'Channel 1',
-            text: `Inspecting equipment tags: verified primary switch SW-01 and patch panel EPP-01.`
-          },
-          {
-            timestamp: Math.floor(duration * 0.8),
-            timestampLabel: formatTime(Math.floor(duration * 0.8)),
-            speaker: 'Channel 1',
-            text: `Audit sequence completed for ${file.name}. All signal flows logged.`
-          }
-        ];
-
-        return buildExtractionResult(file.name, isVideo ? 'video' : 'audio', duration, resolution, segments, keyframes);
-      });
-    }
-
-    function buildExtractionResult(fileName, mediaType, duration, resolution, segments, keyframes) {
-      // Scan equipment tags across all segments
-      const allText = segments.map(s => s.text).join(' ');
-      const detectedTags = scanEquipmentTags(allText);
-
-      // Decorate segments with tags
-      segments.forEach(seg => {
-        seg.detectedTags = scanEquipmentTags(seg.text);
-      });
-
-      // Generate Markdown Document
-      let md = `# Audio & Video Transcription Audit\n\n`;
-      md += `**Source Media**: \`${fileName}\`  \n`;
-      md += `**Duration**: ${formatTime(duration)} &bull; **Resolution**: ${resolution} &bull; **Keyframes Extracted**: ${keyframes.length}\n\n`;
-      md += `---\n\n`;
-
-      if (keyframes.length > 0) {
-        md += `## Keyframe Image Set\n\n`;
-        keyframes.forEach((kf, idx) => {
-          md += `![Frame ${kf.timestampLabel} - ${kf.title}](${kf.dataUrl})\n`;
-          md += `*Figure ${idx + 1}: Frame [${kf.timestampLabel}] — ${kf.title} (Quality: ${Math.round(kf.qualityScore * 100)}%)*\n\n`;
-        });
-        md += `---\n\n`;
       }
 
-      md += `## Timestamped Audio Transcript\n\n`;
-      segments.forEach(seg => {
-        let textWithBoldTags = seg.text;
-        seg.detectedTags.forEach(tag => {
-          textWithBoldTags = textWithBoldTags.replace(new RegExp(`\\b${tag}\\b`, 'g'), `**${tag}**`);
-        });
-        md += `- **[${seg.timestampLabel}] ${seg.speaker}**: ${textWithBoldTags}\n`;
-      });
+      setProg(65, 'Looking for a local transcript engine…');
+      const { engine, engineError } = meta ? await transcribeFile(file, (p) => setProg(75, p)) : { engine: null, engineError: 'file not decodable' };
 
-      if (detectedTags.length > 0) {
-        md += `\n---\n\n## Detected Equipment Tags\n\n`;
-        detectedTags.forEach(tag => {
-          md += `- \`${tag}\`\n`;
-        });
-      }
-
-      return {
-        fileName,
-        mediaType,
+      current = {
+        source: 'recording',
+        fileName: file.name,
+        mediaType: isVideo ? 'video' : 'audio',
         duration,
-        durationLabel: formatTime(duration),
-        resolution,
-        segments,
-        keyframes,
-        detectedTags,
-        markdown: md
+        resolution: isVideo ? `${meta.w}x${meta.h}` : (meta ? 'audio only' : 'unknown'),
+        keyframes, keyframeInfo, engine, engineError, manualText: ''
       };
+      rebuild();
+      endProg('Done — only what was decoded or supplied is shown.');
     }
 
-    async function runProgressFlow(name, resultFn) {
-      progressWrap.style.display = 'block';
-      copyMdBtn.disabled = true;
-      downloadMdBtn.disabled = true;
-
-      const setProg = (pct, phase) => {
-        progressFill.style.width = pct + '%';
-        progressPct.textContent = pct + '%';
-        progressPhase.textContent = phase;
-      };
-
-      setProg(15, 'Reading media container & audio tracks...');
-      await new Promise(r => setTimeout(r, 140));
-
-      setProg(45, 'Extracting video keyframe image set...');
-      await new Promise(r => setTimeout(r, 160));
-
-      setProg(75, 'Transcribing speech & analyzing audio essence...');
-      await new Promise(r => setTimeout(r, 180));
-
-      setProg(90, 'Scanning equipment tags & generating Markdown...');
-      await new Promise(r => setTimeout(r, 120));
-
-      activeResult = await resultFn();
-
-      setProg(100, 'Processing complete.');
-      setTimeout(() => { progressWrap.style.display = 'none'; }, 600);
-
-      renderResults(activeResult);
+    // ── the sample (synthetic, labelled) ──────────────────────────────────────────────────
+    function drawSampleFrame(title, t) {
+      const width = 640, height = 360;
+      const c = document.createElement('canvas'); c.width = width; c.height = height;
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = '#111827'; ctx.fillRect(0, 0, width, height);
+      ctx.strokeStyle = '#fbbf24'; ctx.lineWidth = 4; ctx.strokeRect(12, 12, width - 24, height - 24);
+      ctx.fillStyle = '#fbbf24'; ctx.font = 'bold 34px sans-serif'; ctx.fillText('SAMPLE — NOT A RECORDING', 28, 64);
+      ctx.fillStyle = '#e2e8f0'; ctx.font = 'bold 18px sans-serif'; ctx.fillText(title, 28, 120);
+      ctx.fillStyle = '#94a3b8'; ctx.font = '16px monospace'; ctx.fillText(`drawn placeholder · [${formatTime(t)}]`, 28, 152);
+      return c.toDataURL('image/png');
     }
 
-    function renderResults(res) {
-      // Update Meta
-      document.getElementById('metaFileName').textContent = res.fileName;
-      document.getElementById('metaType').textContent = res.mediaType.toUpperCase();
-      document.getElementById('metaDuration').textContent = res.durationLabel;
-      document.getElementById('metaResolution').textContent = res.resolution;
-      document.getElementById('metaKeyframes').textContent = res.keyframes.length;
-      document.getElementById('metaTags').textContent = res.detectedTags.length;
+    $('loadSampleBtn').addEventListener('click', () => {
+      mediaPlayer.removeAttribute('src'); mediaPlayer.load();
+      current = { source: 'sample' };
+      rebuild();
+    });
 
-      // Enable actions
-      copyMdBtn.disabled = false;
-      downloadMdBtn.disabled = false;
+    // ── build + render ────────────────────────────────────────────────────────────────────
+    function rebuild() {
+      if (!current) return;
+      if (current.source === 'sample' && !current.manualText) {
+        activeResult = sampleResult(tagSet.regexes, drawSampleFrame);
+      } else if (current.source === 'sample') {
+        const s = sampleResult(tagSet.regexes, drawSampleFrame);
+        activeResult = buildResult({ ...s, keyframes: s.keyframes, transcript: resolveTranscript({ source: 'sample', manualText: current.manualText }), tagRegexes: tagSet.regexes });
+      } else {
+        const transcript = resolveTranscript({ source: 'recording', engine: current.engine, engineError: current.engineError, manualText: current.manualText });
+        activeResult = buildResult({ ...current, transcript, tagRegexes: tagSet.regexes });
+      }
+      render(activeResult);
+    }
 
-      // Render Transcript
-      const tContainer = document.getElementById('tabTranscript');
-      tContainer.innerHTML = '';
-      res.segments.forEach(seg => {
+    function seek(t) {
+      if (t == null || !mediaPlayer.currentSrc) return;
+      mediaPlayer.currentTime = t;
+      mediaPlayer.play().catch(() => {});
+    }
+
+    function tagHtml(text, tags) {
+      let html = esc(text);
+      for (const tag of tags) html = html.split(esc(tag)).join(`<span class="detected-tag-badge" title="Detected equipment tag">${esc(tag)}</span>`);
+      return html;
+    }
+
+    function render(res) {
+      const sample = res.source === 'sample';
+      $('metaFileName').textContent = res.fileName;
+      $('metaType').textContent = res.mediaType.toUpperCase();
+      $('metaDuration').textContent = res.durationLabel;
+      $('metaResolution').textContent = res.resolution;
+      $('metaKeyframes').textContent = res.keyframes.length;
+      $('metaTags').textContent = res.tags.length;
+      copyMdBtn.disabled = downloadMdBtn.disabled = false;
+
+      const banner = $('provenance');
+      banner.style.display = 'block';
+      banner.className = 'provenance ' + (sample ? 'is-sample' : 'is-real');
+      banner.innerHTML = sample
+        ? '<b>SAMPLE DATA</b> — a synthetic walkthrough with drawn placeholder frames and a scripted transcript. Not from a recording; not audit evidence.'
+        : `<b>Recording</b> <code>${esc(res.fileName)}</code> · keyframes: ${esc(res.keyframeInfo.note || res.keyframeInfo.status)} · transcript: ${esc(res.transcript.note)}` +
+          (configNote ? `<br><span class="muted">${esc(configNote)}</span>` : '');
+
+      // Transcript
+      const t = $('tabTranscript');
+      t.innerHTML = '';
+      if (!res.transcript.segments.length) {
+        const empty = document.createElement('div');
+        empty.className = 'empty-state';
+        empty.innerHTML = `<div class="empty-state-icon">🔇</div><p><b>${esc(res.transcript.note || NO_ENGINE_NOTE)}</b></p>
+          <p>Nothing has been written for you. Type or paste the transcript below, or load an <code>.srt</code> / <code>.vtt</code> / <code>.txt</code> made on this machine.</p>`;
+        t.appendChild(empty);
+      }
+      for (const seg of res.transcript.segments) {
         const row = document.createElement('div');
         row.className = 'transcript-segment';
+        row.innerHTML = `<span class="ts-chip" title="Click to seek media player">${esc(seg.timestampLabel)}</span>
+          <span class="speaker-label">${esc(seg.speaker || '—')}</span><span class="text-body">${tagHtml(seg.text, seg.detectedTags)}</span>`;
+        row.querySelector('.ts-chip').addEventListener('click', () => seek(seg.timestamp));
+        t.appendChild(row);
+      }
+      t.appendChild(manualPanel(res));
 
-        const chip = document.createElement('span');
-        chip.className = 'ts-chip';
-        chip.textContent = seg.timestampLabel;
-        chip.title = 'Click to seek media player';
-        chip.addEventListener('click', () => {
-          mediaPlayer.currentTime = seg.timestamp;
-          mediaPlayer.play();
-        });
-
-        const speaker = document.createElement('span');
-        speaker.className = 'speaker-label';
-        speaker.textContent = seg.speaker;
-
-        const text = document.createElement('span');
-        text.className = 'text-body';
-
-        // Format tags
-        let html = seg.text;
-        seg.detectedTags.forEach(tag => {
-          html = html.replace(new RegExp(`\\b${tag}\\b`, 'g'), `<span class="detected-tag-badge" title="Detected Equipment Tag">${tag}</span>`);
-        });
-        text.innerHTML = html;
-
-        row.appendChild(chip);
-        row.appendChild(speaker);
-        row.appendChild(text);
-        tContainer.appendChild(row);
-      });
-
-      // Render Keyframes
-      const kContainer = document.getElementById('tabKeyframes');
-      kContainer.innerHTML = '';
-      if (res.keyframes.length === 0) {
-        kContainer.innerHTML = '<div class="empty-state"><p>No video keyframes extracted from this audio file.</p></div>';
+      // Keyframes
+      const k = $('tabKeyframes');
+      k.innerHTML = '';
+      if (!res.keyframes.length) {
+        k.innerHTML = `<div class="empty-state"><p>No keyframes: ${esc(res.keyframeInfo.note || res.keyframeInfo.status || 'none')}.</p></div>`;
       } else {
         const grid = document.createElement('div');
         grid.className = 'keyframes-grid';
-        res.keyframes.forEach(kf => {
+        for (const kf of res.keyframes) {
           const item = document.createElement('div');
           item.className = 'keyframe-item';
-
-          const img = document.createElement('img');
+          const q = kf.qualityScore == null ? 'n/a (sample)' : `${Math.round(kf.qualityScore * 100)}%`;
+          item.innerHTML = `<img alt="" title="Click to jump to timecode">
+            <div class="keyframe-info"><div class="keyframe-title"><span>${esc(kf.title || (sample ? 'SAMPLE' : 'Decoded frame'))}</span>
+            <span class="ts-chip">${esc(kf.timestampLabel)}</span></div>
+            <div class="keyframe-meta">${kf.width}x${kf.height} · quality ${q}${kf.sceneChange != null ? ` · scene change ${Math.round(kf.sceneChange * 100)}%` : ''}</div></div>`;
+          const img = item.querySelector('img');
           img.src = kf.dataUrl;
-          img.alt = kf.title;
-          img.title = 'Click to jump to timecode';
-          img.addEventListener('click', () => {
-            mediaPlayer.currentTime = kf.timestamp;
-            mediaPlayer.play();
-          });
-
-          const info = document.createElement('div');
-          info.className = 'keyframe-info';
-          info.innerHTML = `
-            <div class="keyframe-title">
-              <span>${kf.title}</span>
-              <span class="ts-chip">${kf.timestampLabel}</span>
-            </div>
-            <div class="keyframe-meta">${kf.width}x${kf.height} &bull; Quality: ${Math.round(kf.qualityScore * 100)}%</div>
-          `;
-
-          item.appendChild(img);
-          item.appendChild(info);
+          img.alt = kf.title || `Frame at ${kf.timestampLabel}`;
+          img.addEventListener('click', () => seek(kf.timestamp));
           grid.appendChild(item);
-        });
-        kContainer.appendChild(grid);
+        }
+        k.appendChild(grid);
       }
 
-      // Render Tags
-      const tagContainer = document.getElementById('tabTags');
-      tagContainer.innerHTML = '';
-      if (res.detectedTags.length === 0) {
-        tagContainer.innerHTML = '<div class="empty-state"><p>No equipment tags detected in this media transcript.</p></div>';
+      // Tags
+      const g = $('tabTags');
+      if (!res.tags.length) {
+        g.innerHTML = `<div class="empty-state"><p>No equipment tags found${res.transcript.segments.length ? ' in the transcript' : ' — there is no transcript to scan'}.</p></div>`;
       } else {
-        const table = document.createElement('table');
-        table.className = 'tag-table';
-        table.innerHTML = `
-          <thead>
-            <tr>
-              <th>Equipment / Asset Tag</th>
-              <th>Occurrences</th>
-              <th>Timecodes</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${res.detectedTags.map(tag => {
-              const matchingSegments = res.segments.filter(s => s.detectedTags.includes(tag));
-              const times = matchingSegments.map(s => `<span class="ts-chip" style="margin-right:4px;">${s.timestampLabel}</span>`).join('');
-              return `
-                <tr>
-                  <td><span class="detected-tag-badge">${tag}</span></td>
-                  <td>${matchingSegments.length}</td>
-                  <td>${times}</td>
-                </tr>
-              `;
-            }).join('')}
-          </tbody>
-        `;
-        tagContainer.appendChild(table);
+        g.innerHTML = `<table class="tag-table"><thead><tr><th>Equipment / Asset Tag</th><th>Occurrences</th><th>Timecodes</th></tr></thead><tbody>${
+          res.tags.map((tg) => `<tr><td><span class="detected-tag-badge">${esc(tg.tag)}</span></td><td>${tg.occurrences.length}</td><td>${
+            tg.occurrences.map((o) => `<span class="ts-chip" style="margin-right:4px;" data-t="${o.timestamp ?? ''}">${esc(o.timestampLabel)}</span>`).join('')
+          }</td></tr>`).join('')}</tbody></table>`;
+        g.querySelectorAll('.ts-chip[data-t]').forEach((c) => c.addEventListener('click', () => c.dataset.t !== '' && seek(Number(c.dataset.t))));
       }
 
-      // Render Markdown Box
-      const mdContainer = document.getElementById('tabMarkdown');
-      mdContainer.innerHTML = '';
+      // Markdown
+      const m = $('tabMarkdown');
+      m.innerHTML = '';
       const pre = document.createElement('pre');
       pre.className = 'markdown-box';
       pre.textContent = res.markdown;
-      mdContainer.appendChild(pre);
+      m.appendChild(pre);
     }
 
-    // Action buttons
+    function manualPanel(res) {
+      const box = document.createElement('div');
+      box.className = 'manual-entry';
+      box.innerHTML = `<h3>Operator transcript</h3>
+        <p class="muted">One segment per line: <code>[00:12] Speaker: words</code>, <code>00:12 words</code> or <code>1:02:03 - words</code>; or paste SRT / WebVTT cues. Lines without a timecode continue the line above. Tags are found with the patterns in <code>config.json</code>.</p>
+        <textarea rows="7" spellcheck="false" placeholder="[00:12] Tech: Checking the converter in slot 3…"></textarea>
+        <div class="manual-actions"><button class="primary" data-act="apply">Apply transcript</button>
+        <button data-act="load">Load .srt / .vtt / .txt</button><input type="file" accept=".srt,.vtt,.txt,text/plain,text/vtt" hidden>
+        ${current?.manualText ? '<button data-act="clear">Clear operator transcript</button>' : ''}</div>`;
+      const ta = box.querySelector('textarea');
+      ta.value = current?.manualText || '';
+      box.querySelector('[data-act=apply]').addEventListener('click', () => { current.manualText = ta.value; rebuild(); });
+      const picker = box.querySelector('input[type=file]');
+      box.querySelector('[data-act=load]').addEventListener('click', () => picker.click());
+      picker.addEventListener('change', async () => {
+        if (!picker.files?.length) return;
+        current.manualText = await picker.files[0].text();
+        rebuild();
+      });
+      box.querySelector('[data-act=clear]')?.addEventListener('click', () => { current.manualText = ''; rebuild(); });
+      if (res.source === 'sample' && !current?.manualText) box.querySelector('h3').textContent = 'Operator transcript (replaces the sample transcript)';
+      return box;
+    }
+
+    // ── export ────────────────────────────────────────────────────────────────────────────
     copyMdBtn.addEventListener('click', () => {
       if (!activeResult) return;
       navigator.clipboard.writeText(activeResult.markdown).then(() => {
         const orig = copyMdBtn.textContent;
         copyMdBtn.textContent = '✓ Copied!';
-        setTimeout(() => copyMdBtn.textContent = orig, 1500);
+        setTimeout(() => { copyMdBtn.textContent = orig; }, 1500);
       });
     });
 
@@ -988,12 +917,14 @@
       if (!activeResult) return;
       const blob = new Blob([activeResult.markdown], { type: 'text/markdown;charset=utf-8' });
       const a = document.createElement('a');
-      const baseName = activeResult.fileName.replace(/\.[^/.]+$/, '');
+      const base = activeResult.fileName.replace(/\.[^/.]+$/, '').replace(/[^\w.-]+/g, '_');
       a.href = URL.createObjectURL(blob);
-      a.download = `${baseName}_transcription_audit.md`;
+      a.download = `${activeResult.source === 'sample' ? 'SAMPLE_' : ''}${base}_transcription_audit.md`;
       a.click();
-      URL.revokeObjectURL(a.href);
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
     });
+
+    window.__transcribe = { get result() { return activeResult; }, handleFile };
   </script>
 </body>
 </html>
