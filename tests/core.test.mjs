@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
   parseTimecode, formatTime, parseTranscriptText, compileTagPatterns, indexTags,
-  resolveTranscript, buildResult, sampleResult, NO_ENGINE_NOTE,
+  resolveTranscript, buildResult, sampleResult, NO_ENGINE_NOTE, canonicalTag,
   frameStats, selectKeyframes, planSampleTimes, histogramDistance
 } from '../transcribe-core.mjs';
 
@@ -48,6 +48,22 @@ test('tag patterns come from config, not a device list', () => {
   const { tags } = indexTags(parseTranscriptText('00:01 RK101 next to ADC-01'), custom);
   assert.deepEqual(tags.map((t) => t.tag), ['RK101']);
   assert.ok(compileTagPatterns(['(']).errors.length === 1, 'bad pattern reported, not thrown');
+});
+
+test('a spoken tag (glued, as an engine writes it) indexes with the written one', () => {
+  assert.equal(canonicalTag('EPP01'), 'EPP-01');
+  assert.equal(canonicalTag('EPP 01'), 'EPP-01');
+  assert.equal(canonicalTag('RK101x'), 'RK101x');
+  const segs = parseTranscriptText('00:01 patch panel EPP01 is verified\n00:05 EPP-01 again');
+  const { tags, segments } = indexTags(segs, regexes, { canonicalDash: config.tagCanonicalDash });
+  assert.deepEqual(tags.map((t) => [t.tag, t.occurrences.map((o) => o.timestampLabel)]), [['EPP-01', ['00:01', '00:05']]]);
+  assert.deepEqual(segments[0].tagSpans, ['EPP01'], 'the report bolds the words as spoken');
+});
+
+test('an available engine that has not been run produces nothing until asked', () => {
+  const t = resolveTranscript({ source: 'recording', engineAvailable: 'whisper-tiny.en' });
+  assert.equal(t.status, 'not-run');
+  assert.equal(t.segments.length, 0);
 });
 
 test('a recording with no engine and no operator text yields no invented segments', () => {

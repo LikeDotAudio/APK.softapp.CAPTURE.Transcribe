@@ -556,6 +556,7 @@
     }
     const kfOpts = { ...DEFAULT_KEYFRAME_OPTIONS, ...(config.keyframes || {}) };
     const tagSet = compileTagPatterns(config.tagPatterns);
+    const tagOptions = { canonicalDash: config.tagCanonicalDash !== false };
     if (tagSet.errors.length) configNote += ` Bad tag pattern(s) skipped: ${tagSet.errors.join('; ')}`;
 
     // State of the current item: the inputs buildResult needs, so an operator transcript
@@ -665,7 +666,8 @@
     //   export const name = '...';
     //   export async function transcribe(samples /* Float32Array mono */, sampleRate /* 16000 */, onProgress)
     //     → [{ start: seconds, end: seconds, text }]
-    // It must run on this machine. None ships today, so a recording gets no transcript.
+    // It must run on this machine. engine/stt.mjs (whisper-tiny.en, vendored) imports cheaply;
+    // its worker and ~63 MB model load only when the operator presses "Transcribe locally".
     async function loadEngine() {
       if (!config.sttEngine) return { engine: null, error: 'no sttEngine configured' };
       try {
@@ -693,11 +695,12 @@
       const { engine, error } = await loadEngine();
       if (!engine) return { engine: null, engineError: error };
       try {
-        onStep('Decoding audio for the local transcript engine…');
+        onStep(0, 'Decoding audio to 16 kHz mono…');
         const samples = await decodeMono16k(file);
-        onStep(`Transcribing locally with ${engine.name || config.sttEngine}…`);
-        const segments = await engine.transcribe(samples, 16000, (p) => onStep(`Transcribing… ${Math.round(p * 100)}%`));
-        return { engine: { name: engine.name || config.sttEngine, segments: segments || [] }, engineError: '' };
+        const t0 = performance.now();
+        const segments = await engine.transcribe(samples, 16000, (f, label) => onStep(f, label || `Transcribing… ${Math.round(f * 100)}%`));
+        const secs = (performance.now() - t0) / 1000;
+        return { engine: { name: engine.name || config.sttEngine, segments: segments || [], seconds: secs, audioSeconds: samples.length / 16000 }, engineError: '' };
       } catch (e) {
         return { engine: null, engineError: `engine failed: ${e.message}` };
       }
@@ -734,8 +737,8 @@
         }
       }
 
-      setProg(65, 'Looking for a local transcript engine…');
-      const { engine, engineError } = meta ? await transcribeFile(file, (p) => setProg(75, p)) : { engine: null, engineError: 'file not decodable' };
+      setProg(90, 'Looking for a local transcript engine…');
+      const found = meta ? await loadEngine() : { engine: null, error: 'file not decodable' };
 
       current = {
         source: 'recording',
@@ -743,7 +746,9 @@
         mediaType: isVideo ? 'video' : 'audio',
         duration,
         resolution: isVideo ? `${meta.w}x${meta.h}` : (meta ? 'audio only' : 'unknown'),
-        keyframes, keyframeInfo, engine, engineError, manualText: ''
+        keyframes, keyframeInfo, file,
+        engine: null, engineError: found.error, engineAvailable: found.engine ? (found.engine.name || config.sttEngine) : '',
+        manualText: ''
       };
       rebuild();
       endProg('Done — only what was decoded or supplied is shown.');
@@ -772,13 +777,13 @@
     function rebuild() {
       if (!current) return;
       if (current.source === 'sample' && !current.manualText) {
-        activeResult = sampleResult(tagSet.regexes, drawSampleFrame);
+        activeResult = sampleResult(tagSet.regexes, drawSampleFrame, tagOptions);
       } else if (current.source === 'sample') {
-        const s = sampleResult(tagSet.regexes, drawSampleFrame);
-        activeResult = buildResult({ ...s, keyframes: s.keyframes, transcript: resolveTranscript({ source: 'sample', manualText: current.manualText }), tagRegexes: tagSet.regexes });
+        const s = sampleResult(tagSet.regexes, drawSampleFrame, tagOptions);
+        activeResult = buildResult({ ...s, keyframes: s.keyframes, transcript: resolveTranscript({ source: 'sample', manualText: current.manualText }), tagRegexes: tagSet.regexes, tagOptions });
       } else {
-        const transcript = resolveTranscript({ source: 'recording', engine: current.engine, engineError: current.engineError, manualText: current.manualText });
-        activeResult = buildResult({ ...current, transcript, tagRegexes: tagSet.regexes });
+        const transcript = resolveTranscript({ source: 'recording', engine: current.engine, engineError: current.engineError, engineAvailable: current.engineAvailable, manualText: current.manualText });
+        activeResult = buildResult({ ...current, transcript, tagRegexes: tagSet.regexes, tagOptions });
       }
       render(activeResult);
     }
@@ -789,10 +794,28 @@
       mediaPlayer.play().catch(() => {});
     }
 
-    function tagHtml(text, tags) {
-      let html = esc(text);
-      for (const tag of tags) html = html.split(esc(tag)).join(`<span class="detected-tag-badge" title="Detected equipment tag">${esc(tag)}</span>`);
+    function tagHtml(seg) {
+      let html = esc(seg.text);
+      const spans = seg.tagSpans || seg.detectedTags;
+      spans.forEach((span, i) => {
+        html = html.split(esc(span)).join(`<span class="detected-tag-badge" title="Detected equipment tag ${esc(seg.detectedTags[i] || span)}">${esc(span)}</span>`);
+      });
       return html;
+    }
+
+    let transcribing = false;
+    async function runEngine() {
+      if (!current?.file || transcribing) return;
+      transcribing = true;
+      copyMdBtn.disabled = downloadMdBtn.disabled = true;
+      setProg(1, 'Starting local transcript engine…');
+      const { engine, engineError } = await transcribeFile(current.file, (f, label) => setProg(Math.max(1, Math.round(f * 100)), label));
+      current.engine = engine;
+      current.engineError = engineError;
+      if (!engine) current.engineAvailable = '';
+      transcribing = false;
+      rebuild();
+      endProg(engine ? `Transcribed ${engine.audioSeconds.toFixed(1)} s of audio in ${engine.seconds.toFixed(1)} s, on this machine.` : `Transcript engine failed: ${engineError}`);
     }
 
     function render(res) {
@@ -821,13 +844,26 @@
         empty.className = 'empty-state';
         empty.innerHTML = `<div class="empty-state-icon">🔇</div><p><b>${esc(res.transcript.note || NO_ENGINE_NOTE)}</b></p>
           <p>Nothing has been written for you. Type or paste the transcript below, or load an <code>.srt</code> / <code>.vtt</code> / <code>.txt</code> made on this machine.</p>`;
+        if (res.transcript.status === 'not-run') {
+          empty.querySelector('.empty-state-icon').textContent = '🎙️';
+          const go = document.createElement('button');
+          go.className = 'primary';
+          go.id = 'transcribeBtn';
+          go.textContent = `🎙️ Transcribe locally (${res.transcript.engineName})`;
+          go.title = 'Loads the vendored model (~63 MB) from this app\'s own folder the first time. Nothing leaves this machine.';
+          go.addEventListener('click', runEngine);
+          const p = document.createElement('p');
+          p.className = 'muted';
+          p.textContent = 'First run loads ~63 MB (model + runtime) from this app\'s own folder; nothing is sent anywhere.';
+          empty.append(go, p);
+        }
         t.appendChild(empty);
       }
       for (const seg of res.transcript.segments) {
         const row = document.createElement('div');
         row.className = 'transcript-segment';
         row.innerHTML = `<span class="ts-chip" title="Click to seek media player">${esc(seg.timestampLabel)}</span>
-          <span class="speaker-label">${esc(seg.speaker || '—')}</span><span class="text-body">${tagHtml(seg.text, seg.detectedTags)}</span>`;
+          <span class="speaker-label">${esc(seg.speaker || '—')}</span><span class="text-body">${tagHtml(seg)}</span>`;
         row.querySelector('.ts-chip').addEventListener('click', () => seek(seg.timestamp));
         t.appendChild(row);
       }
@@ -924,7 +960,7 @@
       setTimeout(() => URL.revokeObjectURL(a.href), 1000);
     });
 
-    window.__transcribe = { get result() { return activeResult; }, handleFile };
+    window.__transcribe = { get result() { return activeResult; }, get engineRun() { return current?.engine; }, handleFile, runEngine };
   </script>
 </body>
 </html>

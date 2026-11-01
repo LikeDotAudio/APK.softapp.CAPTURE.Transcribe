@@ -1,6 +1,7 @@
 {
-  "_comment": "CAPTURE.Transcribe tunables. tagPatterns are shape regexes (JavaScript syntax, applied with the g flag) - never a list of known devices. sttEngine is a local ES module path relative to index.html; it is imported lazily and must not send media off the machine. Absent module = no transcript engine.",
-  "tagPatterns": ["\\b[A-Z]{2,5}-\\d{2,4}\\b"],
+  "_comment": "CAPTURE.Transcribe tunables. tagPatterns are shape regexes (JavaScript syntax, applied with the g flag) - never a list of known devices. sttEngine is a local ES module path relative to index.html; it is imported lazily and must not send media off the machine. Absent module = no transcript engine. The second tag pattern catches the glued form a speech engine writes for a spoken tag (EPP01); tagCanonicalDash indexes EPP01 / EPP 01 as EPP-01.",
+  "tagPatterns": ["\\b[A-Z]{2,5}-\\d{2,4}\\b", "\\b[A-Z]{2,5}\\d{2,4}\\b"],
+  "tagCanonicalDash": true,
   "sttEngine": "engine/stt.mjs",
   "keyframes": {
     "candidates": 24,

@@ -8,8 +8,16 @@
 // from it (frames) or what an engine / the operator supplied (transcript). The sample
 // walkthrough is synthetic and is labelled so everywhere it appears.
 
-/** Shape-only tag pattern (letters, dash, digits), used when config.json gives none. */
-export const DEFAULT_TAG_PATTERNS = ['\\b[A-Z]{2,5}-\\d{2,4}\\b'];
+/**
+ * Shape-only tag patterns, used when config.json gives none: the written form (EPP-01) and the
+ * glued form a speech engine writes for a spoken tag (EPP01).
+ */
+export const DEFAULT_TAG_PATTERNS = ['\\b[A-Z]{2,5}-\\d{2,4}\\b', '\\b[A-Z]{2,5}\\d{2,4}\\b'];
+
+/** EPP01 / EPP 01 → EPP-01, so a spoken and a written mention index as one tag. Other shapes pass through. */
+export function canonicalTag(tag) {
+  return String(tag).replace(/^([A-Z]{2,5})[ -]?(\d{2,4})$/, '$1-$2');
+}
 
 /** Keyframe tunables; config.json "keyframes" overrides any of them. */
 export const DEFAULT_KEYFRAME_OPTIONS = {
@@ -121,28 +129,33 @@ export function compileTagPatterns(patterns) {
   return { regexes, errors };
 }
 
-export function scanTags(text, regexes) {
+/** Tags in text, in order found; with canonicalDash each is also normalised by canonicalTag. */
+export function scanTags(text, regexes, { canonicalDash = false } = {}) {
   const found = [];
+  const raw = [];
   for (const re of regexes) {
     re.lastIndex = 0;
     for (const m of String(text).matchAll(re)) {
-      const tag = m[0];
+      const tag = canonicalDash ? canonicalTag(m[0]) : m[0];
+      if (m[0] && !raw.includes(m[0])) raw.push(m[0]);
       if (tag && !found.includes(tag)) found.push(tag);
     }
   }
-  return found;
+  return Object.assign(found, { raw });
 }
 
 /** Decorate each segment with its tags and build the tag → timecodes index. */
-export function indexTags(segments, regexes) {
+export function indexTags(segments, regexes, tagOptions = {}) {
   const index = new Map();
   const decorated = segments.map((seg) => {
-    const detectedTags = scanTags(seg.text, regexes);
+    const found = scanTags(seg.text, regexes, tagOptions);
+    const detectedTags = [...found];
+    const tagSpans = found.raw;
     for (const tag of detectedTags) {
       if (!index.has(tag)) index.set(tag, []);
       index.get(tag).push({ timestamp: seg.timestamp, timestampLabel: seg.timestampLabel });
     }
-    return { ...seg, detectedTags };
+    return { ...seg, detectedTags, tagSpans };
   });
   const tags = [...index.entries()].map(([tag, occurrences]) => ({ tag, occurrences }));
   return { segments: decorated, tags };
@@ -155,7 +168,7 @@ export function indexTags(segments, regexes) {
  * then engine output, then nothing. There is no fallback that writes sentences.
  *   engine: { name, segments: [{ start, end, text }] } | null
  */
-export function resolveTranscript({ source, engine = null, engineError = '', manualText = '' } = {}) {
+export function resolveTranscript({ source, engine = null, engineError = '', engineAvailable = '', manualText = '' } = {}) {
   if (manualText && manualText.trim()) {
     const segments = parseTranscriptText(manualText);
     return { status: 'manual', engineName: '', note: 'Transcript entered by the operator.', segments };
@@ -174,6 +187,9 @@ export function resolveTranscript({ source, engine = null, engineError = '', man
   }
   if (engine && Array.isArray(engine.segments)) {
     return { status: 'empty', engineName: engine.name || 'local engine', note: `${engine.name || 'Local engine'} heard no speech.`, segments: [] };
+  }
+  if (engineAvailable && source !== 'sample') {
+    return { status: 'not-run', engineName: engineAvailable, note: `Not transcribed yet — local engine ${engineAvailable} is available.`, segments: [] };
   }
   if (source === 'sample') {
     return { status: 'sample', engineName: '', note: 'Sample transcript (synthetic).', segments: [] };
@@ -318,8 +334,8 @@ export function sampleWalkthrough() {
  * keyframeInfo: { status: 'decoded' | 'none' | 'sample' | 'failed', note, candidates, rejected }
  * transcript: from resolveTranscript (or { status: 'sample', segments } for the sample)
  */
-export function buildResult({ source, fileName, mediaType, duration, resolution, keyframes = [], keyframeInfo = {}, transcript, tagRegexes }) {
-  const { segments, tags } = indexTags(transcript.segments || [], tagRegexes || compileTagPatterns().regexes);
+export function buildResult({ source, fileName, mediaType, duration, resolution, keyframes = [], keyframeInfo = {}, transcript, tagRegexes, tagOptions = {} }) {
+  const { segments, tags } = indexTags(transcript.segments || [], tagRegexes || compileTagPatterns().regexes, tagOptions);
   const result = {
     source,
     fileName,
@@ -372,7 +388,7 @@ export function buildReport(r) {
   } else {
     for (const seg of r.transcript.segments) {
       let text = seg.text;
-      for (const tag of seg.detectedTags) text = text.split(tag).join(`**${tag}**`);
+      for (const span of seg.tagSpans || seg.detectedTags) text = text.split(span).join(`**${span}**`);
       md += `- **[${seg.timestampLabel}]${seg.speaker ? ' ' + seg.speaker : ''}**: ${text}\n`;
     }
   }
@@ -387,7 +403,7 @@ export function buildReport(r) {
 }
 
 /** The sample walkthrough as a result. drawFrame(title, timestamp) → dataUrl of a drawn placeholder. */
-export function sampleResult(tagRegexes, drawFrame = () => '') {
+export function sampleResult(tagRegexes, drawFrame = () => '', tagOptions = {}) {
   const s = sampleWalkthrough();
   return buildResult({
     source: 'sample',
@@ -398,6 +414,7 @@ export function sampleResult(tagRegexes, drawFrame = () => '') {
     keyframes: s.keyframes.map((k) => ({ ...k, dataUrl: drawFrame(k.title, k.timestamp), width: 640, height: 360, qualityScore: null })),
     keyframeInfo: { status: 'sample', note: 'drawn placeholders, not decoded frames (SAMPLE)' },
     transcript: { status: 'sample', engineName: '', note: 'Sample transcript (synthetic, SAMPLE DATA).', segments: parseTranscriptText(s.transcriptText) },
-    tagRegexes
+    tagRegexes,
+    tagOptions
   });
 }
