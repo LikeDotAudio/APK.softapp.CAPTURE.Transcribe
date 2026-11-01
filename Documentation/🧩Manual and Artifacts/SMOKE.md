@@ -4,14 +4,14 @@ Is `CAPTURE.Transcribe` deployed? Written by `.apk.scripts/smoke.py` from the mo
 
 ← [Wiki home](../README.md)
 
-**❌ FAIL** — 2/3 checks, since 2026-11-01 09:22 EST
+**✅ PASS** — 3/3 checks, since 2026-11-01 09:23 EST
 
 | Check | Target | Result | Detail |
 |---|---|---|---|
-| pushed | [APK.softapp.CAPTURE.Transcribe](https://github.com/LikeDotAudio/APK.softapp.CAPTURE.Transcribe.git) | ❌ | 1 commit(s) not pushed |
+| pushed | [APK.softapp.CAPTURE.Transcribe](https://github.com/LikeDotAudio/APK.softapp.CAPTURE.Transcribe.git) | ✅ | HEAD is on origin |
 | web | [index.html](https://apk.audio/APK%3ASoftapps/CAPTURE/CAPTURE.Transcribe/index.html) | ✅ | HTTP 200 |
 | app | `OS/Audio & Video Transcribe` → `PODS/POD.THIN/Softapps/CAPTURE/CAPTURE.Transcribe/index.html` | ✅ | present |
 
 Re-run: `python3 .apk.scripts/smoke.py PODS/POD.THIN/Softapps/CAPTURE/CAPTURE.Transcribe`
 
-<!-- smoke:sig 715bb0b76b53 since 2026-11-01 09:22 EST -->
+<!-- smoke:sig 26543243f9ba since 2026-11-01 09:23 EST -->
