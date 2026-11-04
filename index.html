@@ -359,25 +359,6 @@
       color: var(--text-muted);
     }
 
-    /* Tags table */
-    .tag-table {
-      width: 100%;
-      border-collapse: collapse;
-      font-size: 0.86rem;
-    }
-
-    .tag-table th {
-      text-align: left;
-      padding: 10px;
-      border-bottom: 2px solid var(--card-border);
-      color: var(--text-muted);
-      font-weight: 600;
-    }
-
-    .tag-table td {
-      padding: 10px;
-      border-bottom: 1px solid #232936;
-    }
 
     /* Markdown Editor / Preview */
     pre.markdown-box {
@@ -432,6 +413,9 @@
     }
     .manual-actions { display: flex; gap: 8px; flex-wrap: wrap; }
   </style>
+  <!-- THE ONE TABLE (FrontEnd/shared/apk-table.*, vendored; check.sh webshared) -->
+  <link rel="stylesheet" href="vendor/apk-table/apk-table.css">
+  <script src="vendor/apk-table/apk-table.js"></script>
 </head>
 <body>
 
@@ -536,6 +520,7 @@
       DEFAULT_KEYFRAME_OPTIONS, NO_ENGINE_NOTE, compileTagPatterns, resolveTranscript, buildResult,
       sampleResult, rgbaToLuma, frameStats, planSampleTimes, selectKeyframes, formatTime
     } from './transcribe-core.mjs';
+    import { tagTable } from './tag-table.mjs';
 
     const $ = (id) => document.getElementById(id);
     const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -899,11 +884,8 @@
       if (!res.tags.length) {
         g.innerHTML = `<div class="empty-state"><p>No equipment tags found${res.transcript.segments.length ? ' in the transcript' : ' — there is no transcript to scan'}.</p></div>`;
       } else {
-        g.innerHTML = `<table class="tag-table"><thead><tr><th>Equipment / Asset Tag</th><th>Occurrences</th><th>Timecodes</th></tr></thead><tbody>${
-          res.tags.map((tg) => `<tr><td><span class="detected-tag-badge">${esc(tg.tag)}</span></td><td>${tg.occurrences.length}</td><td>${
-            tg.occurrences.map((o) => `<span class="ts-chip" style="margin-right:4px;" data-t="${o.timestamp ?? ''}">${esc(o.timestampLabel)}</span>`).join('')
-          }</td></tr>`).join('')}</tbody></table>`;
-        g.querySelectorAll('.ts-chip[data-t]').forEach((c) => c.addEventListener('click', () => c.dataset.t !== '' && seek(Number(c.dataset.t))));
+        g.innerHTML = '';
+        tagTable(g, res.tags, seek);
       }
 
       // Markdown
