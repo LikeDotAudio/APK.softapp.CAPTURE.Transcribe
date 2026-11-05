@@ -532,6 +532,7 @@
     const downloadMdBtn = $('downloadMdBtn');
     const SDK = window.APKSoftapp || null;
 
+    if (SDK) SDK.inheritTheme();   // framed in an OS window: wear the desk's --apk-* tokens
     if (SDK) SDK.describe({
       name: 'Audio & Video Transcribe',
       does: 'Reads a video or audio file in this browser: picks sharp keyframes, runs a local speech-to-text engine on request, finds equipment tags by shape, and writes a Markdown audit. Nothing leaves this machine.',
