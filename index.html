@@ -513,6 +513,8 @@
     <span>Runs entirely in this browser &bull; Refusal over fabrication</span>
   </footer>
 
+  <script src="vendor/apk-contracts/apk-contracts.global.js"></script>
+  <script src="vendor/apk-softapp/apk-softapp.js"></script>
   <script type="module">
     // All extraction logic that does not need the DOM lives in transcribe-core.mjs (tested by
     // tests/core.test.mjs). This file only decodes media, draws, and renders.
@@ -528,6 +530,31 @@
     const mediaPlayer = $('mediaPlayer');
     const copyMdBtn = $('copyMdBtn');
     const downloadMdBtn = $('downloadMdBtn');
+    const SDK = window.APKSoftapp || null;
+
+    if (SDK) SDK.describe({
+      name: 'Audio & Video Transcribe',
+      does: 'Reads a video or audio file in this browser: picks sharp keyframes, runs a local speech-to-text engine on request, finds equipment tags by shape, and writes a Markdown audit. Nothing leaves this machine.',
+      inputs: [
+        { name: 'Media file', from: 'drop or Select Media File (MP4, MOV, WEBM, MP3, WAV, M4A: whatever this browser decodes)', kind: 'file' },
+        { name: 'Operator transcript', from: 'typed or pasted in the panel, or Load .srt / .vtt / .txt', kind: 'file' },
+        { name: 'config.json', from: 'beside this page: tag shape patterns, sttEngine module, keyframe tunables', kind: 'file' },
+        { name: 'Transcript engine', from: 'the local module named by config.json sttEngine (engine/stt.mjs, whisper-tiny.en)' }
+      ],
+      outputs: [
+        { name: 'Transcript, Keyframe Image Set, Detected Tags', to: 'the tabs on this page' },
+        { name: 'Markdown audit', to: '<file>_transcription_audit.md download (Export .md) or the clipboard (Copy Markdown)', kind: 'file' }
+      ],
+      controls: [
+        { name: 'Select Media File / drop', how: 'Click the drop zone or drop a file on it' },
+        { name: 'Transcribe locally', how: 'Click in the Transcript tab to run the local engine (loads a ~63 MB model once)' },
+        { name: 'Apply transcript / Load .srt', how: 'Use the operator transcript panel instead of, or over, the engine' },
+        { name: 'Timestamp chips, keyframes', how: 'Click to seek the player there' },
+        { name: 'Load Sample Walkthrough', how: 'Click for synthetic, labelled demo data (not a recording)' },
+        { name: 'Copy Markdown / Export .md', how: 'Click to copy or download the audit' }
+      ],
+      problems: ['bad_input', 'file_unreadable', 'bad_json', 'config_invalid', 'script_error', 'permission_denied', 'unsupported_browser']
+    });
 
     // ── configuration (config.json beside this page) ──────────────────────────────────────
     let config = { tagPatterns: null, sttEngine: 'engine/stt.mjs', keyframes: {} };
@@ -538,11 +565,20 @@
       config = { ...config, ...(await res.json()) };
     } catch (e) {
       configNote = `config.json not read (${e.message}); using built-in shape pattern and keyframe defaults.`;
+      if (SDK) {
+        const p = SDK.explain(e, { subject: 'config.json' });
+        p.fix = ['The page still works on built-in defaults; fix or restore config.json beside index.html to get your tag patterns back.'].concat(p.fix);
+        SDK.showProblem(p, { onRetry: () => location.reload() });
+      }
     }
     const kfOpts = { ...DEFAULT_KEYFRAME_OPTIONS, ...(config.keyframes || {}) };
     const tagSet = compileTagPatterns(config.tagPatterns);
     const tagOptions = { canonicalDash: config.tagCanonicalDash !== false };
-    if (tagSet.errors.length) configNote += ` Bad tag pattern(s) skipped: ${tagSet.errors.join('; ')}`;
+    if (tagSet.errors.length) {
+      configNote += ` Bad tag pattern(s) skipped: ${tagSet.errors.join('; ')}`;
+      if (SDK) SDK.showProblem('config_invalid', { subject: 'config.json tagPatterns', detail: tagSet.errors.join('; '),
+        fix: ['Each tagPatterns entry is a JavaScript regex string (backslashes doubled in JSON); fix or remove the one named above.'] });
+    }
 
     // State of the current item: the inputs buildResult needs, so an operator transcript
     // can be applied later without re-decoding the media.
@@ -712,7 +748,14 @@
 
       let keyframes = [];
       let keyframeInfo = { status: 'none', note: isVideo ? '' : 'audio only — no picture to extract' };
-      if (!meta) keyframeInfo = { status: 'failed', note: 'this browser cannot decode the file' };
+      if (!meta) {
+        keyframeInfo = { status: 'failed', note: 'this browser cannot decode the file' };
+        if (SDK) SDK.showProblem('bad_input', { subject: file.name,
+          detail: `${file.type || 'unknown type'}: this browser could not read its media container in 8 s`,
+          fix: ['Convert it to MP4 (H.264 + AAC) or WAV and drop it again; MKV, HEVC and some MOV files do not decode in every browser.',
+                'Or paste its transcript in the Operator transcript panel: tags and the audit work without the media.'],
+          onRetry: () => fileInput.click() });
+      }
       else if (isVideo) {
         try {
           ({ keyframes, info: keyframeInfo } = await extractKeyframes(url, duration,
@@ -801,6 +844,14 @@
       transcribing = false;
       rebuild();
       endProg(engine ? `Transcribed ${engine.audioSeconds.toFixed(1)} s of audio in ${engine.seconds.toFixed(1)} s, on this machine.` : `Transcript engine failed: ${engineError}`);
+      if (!engine && SDK) {
+        const missing = /not installed|no transcribe\(\)|no sttEngine/.test(engineError);
+        SDK.showProblem(missing ? 'config_invalid' : 'script_error', { subject: config.sttEngine || 'transcript engine', detail: engineError,
+          fix: missing
+            ? ['config.json sttEngine must name a local ES module beside this page that exports transcribe() (default engine/stt.mjs).']
+            : ['A long file can run the engine out of memory: trim it, or paste an operator transcript instead.'],
+          onRetry: runEngine });
+      }
     }
 
     function render(res) {
@@ -913,7 +964,12 @@
       box.querySelector('[data-act=load]').addEventListener('click', () => picker.click());
       picker.addEventListener('change', async () => {
         if (!picker.files?.length) return;
-        current.manualText = await picker.files[0].text();
+        const f = picker.files[0];
+        try { current.manualText = await f.text(); }
+        catch (e) {
+          if (SDK) SDK.showProblem(SDK.explain(e, { subject: f.name }), { onRetry: () => picker.click() });
+          return;
+        }
         rebuild();
       });
       box.querySelector('[data-act=clear]')?.addEventListener('click', () => { current.manualText = ''; rebuild(); });
@@ -928,6 +984,11 @@
         const orig = copyMdBtn.textContent;
         copyMdBtn.textContent = '✓ Copied!';
         setTimeout(() => { copyMdBtn.textContent = orig; }, 1500);
+      }, (e) => {
+        if (!SDK) return;
+        const p = SDK.explain(e, { subject: 'clipboard' });
+        p.fix = ['Use Export .md instead: it downloads the same Markdown.'].concat(p.fix);
+        SDK.showProblem(p);
       });
     });
 
