@@ -598,6 +598,16 @@
 
     const dropzone = $('dropzone');
     const fileInput = $('fileInput');
+    /* ?media=audio — the AUDIO FILES mode (the OS's Ingest & Capture › Audio
+       Files icon opens it): the picker offers audio only and the drop zone says
+       so. A video dropped anyway is still transcribed; this narrows the offer,
+       it does not refuse a file. */
+    if (new URLSearchParams(location.search).get('media') === 'audio') {
+      fileInput.accept = 'audio/*,.mp3,.wav,.m4a,.flac,.ogg,.aac';
+      dropzone.querySelector('.dropzone-icon').textContent = '🎧';
+      dropzone.querySelector('.dropzone-title').textContent = 'Drop an audio file here, or click to browse';
+      dropzone.querySelector('.dropzone-subtitle').innerHTML = 'Supports MP3, WAV, M4A, FLAC, OGG, AAC (whatever this browser can decode) &bull; Nothing leaves this machine';
+    }
     dropzone.addEventListener('click', () => fileInput.click());
     dropzone.addEventListener('dragover', (e) => { e.preventDefault(); dropzone.classList.add('dragging'); });
     dropzone.addEventListener('dragleave', () => dropzone.classList.remove('dragging'));
